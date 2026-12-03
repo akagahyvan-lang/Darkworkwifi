@@ -1,8 +1,8 @@
 # Pointage Wi-Fi — MVP
 
-Prototype de pointage déclenché par un événement d'authentification Wi-Fi d'entreprise. Le système reçoit un identifiant professionnel fourni par le contrôleur Wi-Fi/RADIUS après une authentification réussie, puis enregistre une première arrivée par salarié et par journée locale.
+Prototype de pointage déclenché par les événements d'authentification Wi-Fi de l'entreprise. Il reçoit des identifiants professionnels nominatifs via un webhook signé après une connexion ou une déconnexion, et propose une interface pour les pointages manuels.
 
-**Ce projet ne détecte pas automatiquement les téléphones.** Il ne scanne pas le réseau, ne collecte pas les adresses MAC et ne suit pas les appareils en continu. L'intégration suppose des comptes Wi-Fi nominatifs (idéalement 802.1X/RADIUS) et une information claire des salariés. Faites valider le dispositif par vos responsables RH/juridiques selon les règles applicables.
+**Le système ne détecte pas automatiquement les téléphones.** Il ne scanne pas le réseau, ne collecte pas les adresses MAC et ne suit pas les appareils en continu. L'intégration suppose des comptes Wi-Fi nominatifs (idéalement 802.1X/RADIUS) et un contrôleur capable d'envoyer des événements. Une connexion/déconnexion ne prouve pas nécessairement la présence effective au poste. Informez les salariés, faites valider le dispositif par RH/juridique et définissez les règles de conservation et de correction.
 
 ## Démarrage
 
@@ -17,43 +17,40 @@ cp .env.example .env
 uvicorn app.main:app --reload
 ```
 
-Ouvrir http://127.0.0.1:8000. Documentation API : http://127.0.0.1:8000/docs.
-
-Le serveur refuse de démarrer si les secrets ne font pas au moins 32 caractères. Générer chaque valeur avec :
+Ouvrir http://127.0.0.1:8000. Documentation API : http://127.0.0.1:8000/docs. Le serveur refuse de démarrer si les secrets ne font pas au moins 32 caractères. Générer chaque valeur avec :
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Configurer `APP_TIMEZONE` avec un fuseau IANA approprié (par exemple `Africa/Abidjan` ou `Europe/Paris`). Les pointages sont groupés selon cette date locale ; les heures sont conservées en UTC. SQLite sert au prototype, pas nécessairement à un déploiement multi-instance.
+Configurez `APP_TIMEZONE` dans `.env` avec un fuseau IANA (par ex. `Africa/Abidjan`). Les dates du journal suivent ce fuseau et les heures sont stockées en UTC. SQLite est fourni pour le prototype ; prévoyez une base et des sauvegardes adaptées en production.
 
-## Connecter le Wi-Fi
+## Connexion au routeur / contrôleur Wi-Fi
 
-Configurer le contrôleur Wi-Fi/RADIUS pour appeler `POST /webhooks/wifi/connected` après authentification réussie. Envoyer un JSON similaire à :
+Le projet ne peut pas se connecter directement sans connaître le modèle, le firmware et l'API du routeur. Ne mettez pas les identifiants administrateur du routeur dans le navigateur. Configurez plutôt le contrôleur, le serveur RADIUS ou un connecteur de confiance pour transmettre des événements au serveur de pointage, par HTTPS. Le connecteur doit faire correspondre l'identité Wi-Fi nominative au `employee_id` interne.
+
+`POST /webhooks/wifi/event` accepte les événements de connexion et déconnexion :
 
 ```json
-{"employee_id":"E-1042","occurred_at":"2026-12-03T08:02:00Z"}
+{"employee_id":"E-1042","event_type":"connected","occurred_at":"2026-12-03T08:02:00Z"}
 ```
 
-En-têtes requis :
+Pour le départ, envoyer `"event_type":"disconnected"`. En-têtes obligatoires :
 
-- `X-Event-Id` : identifiant de l'événement fourni par le contrôleur (utilisé pour le suivi des livraisons côté intégration).
+- `X-Event-Id` : identifiant unique de l'événement, qui rend les tentatives de livraison répétées idempotentes.
 - `X-Signature` : `sha256=<hex HMAC-SHA256 du corps JSON exact>`, calculé avec `WEBHOOK_SECRET`.
 
-Exemple de signature pour une intégration de confiance :
+Un événement `connected` devient une arrivée ; `disconnected` devient un départ. L'ancien endpoint `/webhooks/wifi/connected` reste disponible pour les intégrations existantes et traite toujours une connexion comme une arrivée. L'intégration du routeur varie selon le fabricant ; testez notamment la stabilité des événements de déconnexion et les reconnexions automatiques.
 
-```python
-import hashlib, hmac
-signature = "sha256=" + hmac.new(secret.encode(), body_bytes, hashlib.sha256).hexdigest()
-```
+## Saisie manuelle
 
-Utiliser HTTPS, garder le secret hors du dépôt et limiter l'accès réseau à l'endpoint webhook. Ne transmettez pas de MAC, numéro de téléphone, SSID ou autres identifiants d'appareil. La validation est idempotente par salarié et date : les connexions suivantes le même jour ne changent pas l'heure initiale. Un retour `already_recorded` signifie que l'arrivée était déjà enregistrée.
+La page `/` contient un formulaire pour saisir une arrivée ou un départ avec l'identifiant salarié, la date/heure réelle, le nom de l'opérateur et un motif facultatif. Les saisies sont marquées « Manuel » dans le journal ; elles nécessitent le jeton administrateur et sont visibles dans le même historique que les événements Wi-Fi. L'API `POST /api/punches` sert à ce formulaire. Consultez `GET /api/attendance?date=YYYY-MM-DD` avec `Authorization: Bearer <ADMIN_TOKEN>`.
 
-## API et interface
+Si la panne de courant éteint aussi le serveur ou le réseau, l'interface web ne sera pas disponible pendant la panne. Utilisez alors une feuille de présence ou un appareil autonome, puis reportez les heures réelles dans le formulaire après le rétablissement ; ne saisissez pas l'heure de rétablissement comme heure de présence. Pour conserver une saisie immédiatement pendant une panne, hébergez le service et le réseau local sur une alimentation de secours (UPS) et testez ce fonctionnement.
 
-- `POST /webhooks/wifi/connected` : événement signé du contrôleur.
-- `GET /api/attendance?date=YYYY-MM-DD` : pointages, avec `Authorization: Bearer <ADMIN_TOKEN>`.
-- `GET /health` : état de santé sans données personnelles.
-- `/` : tableau de bord simple, jeton conservé en mémoire dans l'onglet.
+## Sécurité et exploitation
 
-Avant tout usage réel, définir la durée de conservation, les procédures de correction/contestation, les personnes autorisées et les sauvegardes. Protéger l'interface derrière HTTPS et un accès réseau approprié. Ce MVP n'est pas à lui seul un système RH réglementaire ; une connexion Wi-Fi ne prouve pas nécessairement une présence effective au poste.
+- Utilisez HTTPS, protégez les secrets et limitez l'accès réseau à l'interface et au webhook.
+- Ne transmettez pas de MAC, numéro de téléphone ou autre identifiant d'appareil.
+- Restreignez l'accès au journal ; prévoyez une politique de conservation, des sauvegardes et une procédure de correction/contestation.
+- `/health` ne renvoie que l'état de santé. Le jeton d'administration est gardé en mémoire dans l'onglet du tableau de bord, pas dans le stockage persistant du navigateur.

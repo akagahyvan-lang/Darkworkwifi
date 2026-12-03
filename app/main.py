@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import os
-import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
@@ -44,6 +42,18 @@ class WifiEvent(BaseModel):
 
     employee_id: str = Field(min_length=1, max_length=EMPLOYEE_ID_MAX_LENGTH)
     occurred_at: datetime
+    # `event_type` is optional so existing connect-only router integrations keep working.
+    event_type: Literal["connected", "disconnected"] = "connected"
+
+
+class ManualPunch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    employee_id: str = Field(min_length=1, max_length=EMPLOYEE_ID_MAX_LENGTH)
+    event_type: Literal["arrival", "departure"]
+    occurred_at: datetime
+    operator: str = Field(min_length=1, max_length=100)
+    note: str = Field(default="", max_length=500)
 
 
 @contextmanager
@@ -72,9 +82,29 @@ def initialize_database() -> None:
                 PRIMARY KEY (employee_id, attendance_date)
             )"""
         )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS attendance_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                employee_id TEXT NOT NULL,
+                event_type TEXT NOT NULL CHECK (event_type IN ('arrival', 'departure')),
+                occurred_at TEXT NOT NULL,
+                source TEXT NOT NULL CHECK (source IN ('wifi', 'manual')),
+                event_id TEXT UNIQUE,
+                operator TEXT,
+                note TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+        # Preserve arrivals recorded by the first MVP when upgrading its database.
+        conn.execute(
+            """INSERT OR IGNORE INTO attendance_events
+               (employee_id, event_type, occurred_at, source, event_id)
+               SELECT employee_id, 'arrival', first_seen_at, 'wifi',
+                      'legacy:' || employee_id || ':' || attendance_date
+               FROM attendance"""
+        )
 
 
-app = FastAPI(title="Pointage Wi-Fi", version="1.0.0")
+app = FastAPI(title="Pointage Wi-Fi", version="2.0.0")
 
 
 @app.on_event("startup")
@@ -88,18 +118,52 @@ def require_admin(authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail="Authentification requise")
 
 
+def normalized_employee_id(value: str) -> str:
+    if value != value.strip() or any(ord(char) < 32 for char in value):
+        raise HTTPException(status_code=400, detail="Identifiant salarié invalide")
+    return value
+
+
+def normalized_timestamp(value: datetime) -> tuple[str, str]:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise HTTPException(status_code=400, detail="occurred_at doit inclure un fuseau horaire")
+    utc_value = value.astimezone(timezone.utc)
+    timestamp = utc_value.isoformat(timespec="seconds").replace("+00:00", "Z")
+    local_day = utc_value.astimezone(APP_TIMEZONE).date().isoformat()
+    return timestamp, local_day
+
+
+def insert_event(
+    *, employee_id: str, event_type: Literal["arrival", "departure"], occurred_at: str,
+    source: Literal["wifi", "manual"], event_id: str | None = None,
+    operator: str | None = None, note: str = "",
+) -> tuple[int | None, bool]:
+    with database() as conn:
+        try:
+            cursor = conn.execute(
+                """INSERT INTO attendance_events
+                   (employee_id, event_type, occurred_at, source, event_id, operator, note)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (employee_id, event_type, occurred_at, source, event_id, operator, note),
+            )
+            return cursor.lastrowid, False
+        except sqlite3.IntegrityError:
+            if event_id is None:
+                raise
+            row = conn.execute(
+                "SELECT id FROM attendance_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if row is not None:
+                return row["id"], True
+            raise
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/webhooks/wifi/connected")
-async def wifi_connected(
-    request: Request,
-    x_signature: str = Header(default=""),
-    x_event_id: str = Header(default=""),
-) -> dict[str, object]:
-    # The event ID is required for the gateway's own delivery/retry tracking.
+async def receive_wifi_event(request: Request, x_signature: str, x_event_id: str) -> dict[str, object]:
     if not x_event_id or len(x_event_id) > 200 or any(ord(char) < 32 for char in x_event_id):
         raise HTTPException(status_code=400, detail="X-Event-Id manquant ou invalide")
 
@@ -121,32 +185,64 @@ async def wifi_connected(
     except (ValidationError, ValueError):
         raise HTTPException(status_code=400, detail="Événement JSON invalide") from None
 
-    employee_id = event.employee_id
-    if employee_id != employee_id.strip() or any(ord(char) < 32 for char in employee_id):
-        raise HTTPException(status_code=400, detail="Identifiant salarié invalide")
-    if event.occurred_at.tzinfo is None or event.occurred_at.utcoffset() is None:
-        raise HTTPException(status_code=400, detail="occurred_at doit inclure un fuseau horaire")
-
-    event_utc = event.occurred_at.astimezone(timezone.utc)
-    local_date = event_utc.astimezone(APP_TIMEZONE).date().isoformat()
-    timestamp_utc = event_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
-
-    with database() as conn:
-        cursor = conn.execute(
-            """INSERT INTO attendance (employee_id, attendance_date, first_seen_at)
-               VALUES (?, ?, ?)
-               ON CONFLICT(employee_id, attendance_date) DO NOTHING""",
-            (employee_id, local_date, timestamp_utc),
-        )
-        row = conn.execute(
-            "SELECT first_seen_at FROM attendance WHERE employee_id = ? AND attendance_date = ?",
-            (employee_id, local_date),
-        ).fetchone()
-
+    employee_id = normalized_employee_id(event.employee_id)
+    timestamp, local_day = normalized_timestamp(event.occurred_at)
+    punch_type: Literal["arrival", "departure"] = (
+        "arrival" if event.event_type == "connected" else "departure"
+    )
+    row_id, duplicate = insert_event(
+        employee_id=employee_id, event_type=punch_type, occurred_at=timestamp,
+        source="wifi", event_id=x_event_id,
+    )
     return {
-        "status": "recorded" if cursor.rowcount == 1 else "already_recorded",
-        "attendance_date": local_date,
-        "first_seen_at": row["first_seen_at"],
+        "status": "duplicate" if duplicate else "recorded",
+        "id": row_id,
+        "employee_id": employee_id,
+        "event_type": punch_type,
+        "attendance_date": local_day,
+        "occurred_at": timestamp,
+    }
+
+
+@app.post("/webhooks/wifi/event")
+async def wifi_event(
+    request: Request,
+    x_signature: str = Header(default=""),
+    x_event_id: str = Header(default=""),
+) -> dict[str, object]:
+    """Receive signed connected/disconnected events from a trusted Wi-Fi controller."""
+    return await receive_wifi_event(request, x_signature, x_event_id)
+
+
+@app.post("/webhooks/wifi/connected")
+async def wifi_connected(
+    request: Request,
+    x_signature: str = Header(default=""),
+    x_event_id: str = Header(default=""),
+) -> dict[str, object]:
+    """Backward-compatible connect-only endpoint from the first MVP."""
+    return await receive_wifi_event(request, x_signature, x_event_id)
+
+
+@app.post("/api/punches")
+def create_manual_punch(
+    punch: ManualPunch,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    require_admin(authorization)
+    employee_id = normalized_employee_id(punch.employee_id)
+    operator = punch.operator.strip()
+    if not operator:
+        raise HTTPException(status_code=400, detail="Le nom de l'opérateur est obligatoire")
+    timestamp, local_day = normalized_timestamp(punch.occurred_at)
+    row_id, _ = insert_event(
+        employee_id=employee_id, event_type=punch.event_type, occurred_at=timestamp,
+        source="manual", operator=operator, note=punch.note.strip(),
+    )
+    return {
+        "status": "recorded", "id": row_id, "employee_id": employee_id,
+        "event_type": punch.event_type, "attendance_date": local_day,
+        "occurred_at": timestamp, "source": "manual",
     }
 
 
@@ -159,9 +255,10 @@ def list_attendance(
     day = (date_filter or datetime.now(APP_TIMEZONE).date()).isoformat()
     with database() as conn:
         rows = conn.execute(
-            """SELECT employee_id, attendance_date, first_seen_at
-               FROM attendance WHERE attendance_date = ?
-               ORDER BY first_seen_at, employee_id""",
+            """SELECT id, employee_id, event_type, occurred_at, source, operator, note
+               FROM attendance_events
+               WHERE substr(occurred_at, 1, 10) = ?
+               ORDER BY occurred_at, employee_id""",
             (day,),
         ).fetchall()
     return {"date": day, "timezone": str(APP_TIMEZONE), "records": [dict(row) for row in rows]}
@@ -178,48 +275,86 @@ DASHBOARD = r"""<!doctype html>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Pointage Wi-Fi</title>
   <style>
-    body{font:16px system-ui,sans-serif;max-width:900px;margin:3rem auto;padding:0 1rem;color:#172033;background:#f6f8fb}
-    h1{margin-bottom:.25rem}.muted{color:#596579}.panel{background:white;border:1px solid #dce2eb;border-radius:12px;padding:1.25rem;margin:1rem 0}
-    label{display:block;font-weight:600;margin:.6rem 0 .25rem}input,button{font:inherit;padding:.65rem;border:1px solid #b8c2d1;border-radius:7px}
-    input{max-width:100%;box-sizing:border-box}button{background:#164f9b;color:white;border:0;cursor:pointer;margin-top:1rem}
-    table{width:100%;border-collapse:collapse;margin-top:1rem}th,td{text-align:left;padding:.7rem;border-bottom:1px solid #e5e9ef}
-    .error{color:#a32121}.row{display:flex;gap:1rem;align-items:end;flex-wrap:wrap}
+    :root{font:16px system-ui,sans-serif;color:#172033;background:#f4f6fa}*{box-sizing:border-box}
+    body{max-width:1100px;margin:2.5rem auto;padding:0 1rem}h1{margin-bottom:.3rem}.muted{color:#596579}
+    .panel{background:white;border:1px solid #dce2eb;border-radius:12px;padding:1.25rem;margin:1rem 0}
+    label{display:block;font-weight:600;margin:.6rem 0 .25rem}input,select,textarea,button{font:inherit;padding:.65rem;border:1px solid #b8c2d1;border-radius:7px}
+    input,select,textarea{width:100%}button{background:#164f9b;color:white;border:0;cursor:pointer;margin-top:1rem}button.secondary{background:#43536a}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:.8rem}table{width:100%;border-collapse:collapse;margin-top:1rem}
+    th,td{text-align:left;padding:.7rem;border-bottom:1px solid #e5e9ef;vertical-align:top}th{background:#f8f9fc}
+    .error{color:#a32121}.success{color:#17643a}.bar{display:flex;gap:.8rem;align-items:end;flex-wrap:wrap}.bar>div{min-width:190px}
+    .badge{display:inline-block;padding:.2rem .55rem;border-radius:1rem;background:#e8f2ff}.badge.departure{background:#fff0df}
+    @media(max-width:650px){table{font-size:.87rem}th,td{padding:.45rem}}
   </style>
 </head>
 <body>
-  <h1>Pointage Wi-Fi</h1><p class="muted">Arrivées enregistrées après authentification au Wi-Fi de l'entreprise.</p>
+  <h1>Pointage Wi-Fi</h1>
+  <p class="muted">Suivi des arrivées et départs, avec saisie manuelle en cas d'indisponibilité du Wi-Fi.</p>
   <section class="panel">
-    <p><strong>Accès réservé au personnel autorisé.</strong> Le jeton est gardé uniquement en mémoire dans cet onglet.</p>
-    <div class="row"><div><label for="token">Jeton administrateur</label><input id="token" type="password" autocomplete="off" size="44"></div>
-    <div><label for="day">Date</label><input id="day" type="date"></div></div>
-    <button id="load">Afficher les pointages</button><p id="message" role="status" class="muted"></p>
-    <div id="results"></div>
+    <h2>Accès administrateur</h2>
+    <p class="muted">Le jeton est gardé uniquement en mémoire dans cet onglet et n'est pas enregistré dans le navigateur.</p>
+    <label for="token">Jeton administrateur</label><input id="token" type="password" autocomplete="off">
   </section>
-  <p class="muted">Utilisez des comptes Wi-Fi nominatifs et informez les salariés du fonctionnement, des accès aux données et de leur durée de conservation.</p>
+  <section class="panel">
+    <h2>Saisie manuelle / correction</h2>
+    <p class="muted">Saisir l'heure réelle de l'événement. Les entrées manuelles sont identifiées et attribuées à l'opérateur.</p>
+    <form id="manual-form">
+      <div class="grid">
+        <div><label for="employee">Identifiant salarié</label><input id="employee" required maxlength="80" autocomplete="off"></div>
+        <div><label for="event-type">Type de pointage</label><select id="event-type"><option value="arrival">Arrivée</option><option value="departure">Départ</option></select></div>
+        <div><label for="occurred-at">Date et heure réelles</label><input id="occurred-at" type="datetime-local" required></div>
+        <div><label for="operator">Nom de l'opérateur</label><input id="operator" required maxlength="100" autocomplete="name"></div>
+      </div>
+      <label for="note">Motif / commentaire (facultatif)</label><textarea id="note" rows="2" maxlength="500" placeholder="Ex. panne de courant, Wi-Fi indisponible"></textarea>
+      <button type="submit">Enregistrer le pointage manuel</button><p id="form-message" role="status" class="muted"></p>
+    </form>
+  </section>
+  <section class="panel">
+    <h2>Journal des pointages</h2>
+    <div class="bar"><div><label for="day">Date (heure locale)</label><input id="day" type="date"></div><button id="load" class="secondary">Actualiser</button></div>
+    <p id="list-message" role="status" class="muted"></p><div id="results"></div>
+  </section>
+  <p class="muted">Les connexions/déconnexions du routeur ne prouvent pas à elles seules la présence au poste. Informez les salariés et définissez les règles de correction, d'accès et de conservation des données.</p>
 <script>
-  const day = document.querySelector('#day');
-  day.value = new Date().toISOString().slice(0, 10);
-  document.querySelector('#load').addEventListener('click', async () => {
-    const message = document.querySelector('#message');
-    const results = document.querySelector('#results');
-    message.textContent = 'Chargement…'; results.replaceChildren();
+  const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  const token = () => document.querySelector('#token').value;
+  const day = document.querySelector('#day'); day.value = localDate();
+  const localDateTime = document.querySelector('#occurred-at');
+  const now = new Date(); localDateTime.value = `${localDate(now)}T${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
+
+  async function loadRecords() {
+    const message = document.querySelector('#list-message'), results = document.querySelector('#results');
+    message.textContent = 'Chargement…'; message.className = 'muted'; results.replaceChildren();
     try {
-      const response = await fetch(`/api/attendance?date=${encodeURIComponent(day.value)}`, {
-        headers: {Authorization: `Bearer ${document.querySelector('#token').value}`}
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || 'Erreur de chargement');
-      const table = document.createElement('table');
-      const header = table.createTHead().insertRow();
-      ['Identifiant salarié', 'Date', 'Première connexion'].forEach(text => { const th = document.createElement('th'); th.textContent = text; header.appendChild(th); });
-      const body = table.createTBody();
+      const response = await fetch(`/api/attendance?date=${encodeURIComponent(day.value)}`, {headers:{Authorization:`Bearer ${token()}`}});
+      const data = await response.json(); if (!response.ok) throw new Error(data.detail || 'Erreur de chargement');
+      const table = document.createElement('table'), head = table.createTHead().insertRow();
+      ['Salarié','Événement','Heure','Source','Opérateur','Commentaire'].forEach(text => {const th=document.createElement('th');th.textContent=text;head.appendChild(th)});
+      const body=table.createTBody();
       data.records.forEach(record => {
-        const row = body.insertRow();
-        [record.employee_id, record.attendance_date, record.first_seen_at].forEach(value => { row.insertCell().textContent = value; });
+        const row=body.insertRow(); row.insertCell().textContent=record.employee_id;
+        const type=row.insertCell(), badge=document.createElement('span'); badge.className=`badge ${record.event_type}`;
+        badge.textContent=record.event_type==='arrival'?'Arrivée':'Départ'; type.appendChild(badge);
+        row.insertCell().textContent=new Date(record.occurred_at).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'});
+        row.insertCell().textContent=record.source==='wifi'?'Routeur Wi-Fi':'Manuel';
+        row.insertCell().textContent=record.operator||'—'; row.insertCell().textContent=record.note||'—';
       });
-      results.appendChild(table);
-      message.textContent = `${data.records.length} pointage(s) — fuseau : ${data.timezone}`;
-    } catch (error) { message.textContent = error.message; message.className = 'error'; }
+      results.appendChild(table); message.textContent=`${data.records.length} événement(s) — fuseau : ${data.timezone}`;
+    } catch(error) {message.textContent=error.message;message.className='error'}
+  }
+  document.querySelector('#load').addEventListener('click',loadRecords);
+  document.querySelector('#manual-form').addEventListener('submit',async event=>{
+    event.preventDefault(); const message=document.querySelector('#form-message'); message.textContent='Enregistrement…'; message.className='muted';
+    try {
+      const localValue=localDateTime.value;
+      if(!localValue) throw new Error('Choisissez la date et l’heure du pointage.');
+      const response=await fetch('/api/punches',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${token()}`},
+        body:JSON.stringify({employee_id:document.querySelector('#employee').value,event_type:document.querySelector('#event-type').value,
+          occurred_at:new Date(localValue).toISOString(),operator:document.querySelector('#operator').value,note:document.querySelector('#note').value})});
+      const data=await response.json(); if(!response.ok) throw new Error(data.detail||'Erreur lors de l’enregistrement');
+      message.textContent=`Pointage ${data.event_type==='arrival'?'d’arrivée':'de départ'} enregistré pour ${data.employee_id} à ${new Date(data.occurred_at).toLocaleString('fr-FR')}.`;
+      message.className='success'; day.value=data.attendance_date; await loadRecords();
+    } catch(error) {message.textContent=error.message;message.className='error'}
   });
 </script>
 </body></html>"""
